@@ -213,6 +213,43 @@ fn quitting_while_sync_still_gets_ready_waits_for_it_before_the_fence() {
 }
 
 #[test]
+fn a_cold_start_that_ends_after_held_choices_are_saved_still_finishes_the_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("sync.json"),
+        enabled_doc(dir.path()).to_string(),
+    )
+    .unwrap();
+    let release = held_key(dir.path(), "dev");
+    let app = coordinator(dir.path());
+    app.set_sync_type("history".into(), false);
+    app.hold_for_quit();
+    let watched = dir.path().to_path_buf();
+    let watcher = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if saved_doc(&watched).is_some_and(|saved| saved["types"]["history"] == json!(false)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(release);
+    });
+    let done = ui_bridge::shutdown_by(&app, Instant::now() + Duration::from_secs(4));
+    watcher.join().unwrap();
+    assert!(
+        done.finished,
+        "a cold start that ends inside the drain's deadline, after the held choices are saved, doesn't fail the drain"
+    );
+    assert_eq!(
+        saved_doc(dir.path()).map(|saved| saved["types"]["history"].clone()),
+        Some(json!(false)),
+        "the held choice is still saved after the cold start"
+    );
+    app.begin_shutdown();
+}
+
+#[test]
 fn a_sync_choice_made_while_sync_gets_ready_reaches_the_engine() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

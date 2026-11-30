@@ -266,8 +266,6 @@ fn persist_and_stop_by(
         .and(history)
         .and(stored)
         .and(Settled::of(fenced, true));
-    let finished = required.finished && crate::shutdown_watchdog::finished_by(deadline);
-    let _ = done.send(finished);
     if !required.finished {
         log::warn!(
             "a profile write was still running at the deadline (sync and shared folders {services:?}, WebKit history {history:?}, session {stored:?}, folder closed {fenced})"
@@ -278,8 +276,9 @@ fn persist_and_stop_by(
         );
         ardia_telemetry::counts::add(budget.failed_counter, 1);
     }
-    if !finished {
+    if !required.finished {
         ardia_telemetry::seal_writes_by(deadline);
+        let _ = done.send(false);
         return;
     }
     coordinator.stop_extras();
@@ -293,7 +292,11 @@ fn persist_and_stop_by(
             );
         }
     }
-    ardia_telemetry::seal_writes_by(deadline);
+    let sealed = ardia_telemetry::seal_writes_by(deadline);
+    if !sealed {
+        log::warn!("a telemetry write was still running at the deadline");
+    }
+    let _ = done.send(sealed && crate::shutdown_watchdog::finished_by(deadline));
 }
 
 pub fn end_if_undrained(drained: bool, end: impl FnOnce(i32)) {

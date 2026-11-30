@@ -444,7 +444,7 @@ void CheckTerminateHeld(uint64_t asked) {
 }
 
 NSApplicationTerminateReply AskHostBeforeTerminating(id, SEL, NSApplication *) {
-  if (!Hosted() || !gHost.event) return NSTerminateNow;
+  if (gAnsweringTerminate || !Hosted() || !gHost.event) return NSTerminateNow;
   const uint64_t asked = ++gTerminateAsks;
   gTerminateAsked = asked;
   Emit(@{@"event" : @"menuCommand", @"command" : @"terminateRequested", @"arg" : NativeQuit(asked)});

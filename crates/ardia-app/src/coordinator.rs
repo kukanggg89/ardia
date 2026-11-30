@@ -296,6 +296,7 @@ const UPDATE_HOLD_CHECK: std::time::Duration = std::time::Duration::from_millis(
 pub const QUITS_HELD_FOR_REJECTED_UPDATE: &str = "quits_held_for_rejected_update";
 pub const QUIT_HOLDS_FOR_UPDATES_TIMED_OUT: &str = "quit_holds_for_rejected_update_timed_out";
 pub const QUITS_FOR_ENDED_NATIVE_QUITS: &str = "system_quits_dropped_for_an_ended_native_quit";
+pub const STALE_NATIVE_QUIT_REQUESTS: &str = "system_quit_requests_for_an_ended_native_quit";
 
 pub struct AppCoordinator {
     me: Weak<AppCoordinator>,
@@ -315,6 +316,7 @@ pub struct AppCoordinator {
     pub(crate) shutting_down: Arc<AtomicBool>,
     pub(crate) quit_attempt: Mutex<Option<QuitAttempt>>,
     native_quit: AtomicU64,
+    newest_native_quit: AtomicU64,
     pub(crate) started: AtomicBool,
     pending_urls: Mutex<Vec<crate::counted::Counted<(String, Batch)>>>,
     link_batches: Mutex<crate::links::LinkBatches>,
@@ -396,6 +398,7 @@ impl AppCoordinator {
             shutting_down,
             quit_attempt: Mutex::new(None),
             native_quit: AtomicU64::new(0),
+            newest_native_quit: AtomicU64::new(0),
             started: AtomicBool::new(false),
             pending_urls: Mutex::new(Vec::new()),
             link_batches: Mutex::new(crate::links::LinkBatches::default()),
@@ -2053,8 +2056,13 @@ impl AppCoordinator {
             }
             return;
         };
+        self.newest_native_quit.fetch_max(asked, Ordering::AcqRel);
         self.native_quit.store(asked, Ordering::Release);
         self.forget_quit_for_another_native(asked);
+    }
+
+    fn ended_native_quit(&self, asked: u64) -> bool {
+        asked != 0 && self.newest_native_quit.fetch_max(asked, Ordering::AcqRel) > asked
     }
 
     fn forget_quit_for_another_native(&self, asked: u64) {
@@ -2113,6 +2121,11 @@ impl AppCoordinator {
     }
 
     pub(crate) fn terminate_requested(&self, asked: u64) {
+        if self.ended_native_quit(asked) {
+            ardia_telemetry::counts::count(STALE_NATIVE_QUIT_REQUESTS);
+            log::info!("a request for a system quit that already ended was ignored");
+            return;
+        }
         self.native_quit.store(asked, Ordering::Release);
         self.forget_quit_for_another_native(asked);
         if self.is_shutting_down() {
@@ -4693,6 +4706,32 @@ mod tests {
             Some(&(true, 2)),
             "the answer names the native quit it is for"
         );
+    }
+
+    #[test]
+    fn a_stale_quit_request_queued_behind_a_reset_never_replaces_the_newer_one() {
+        let (app, mock) = quitting_app();
+        for n in 0..(ardia_engine::DEFAULT_EVENT_CAPACITY as u64 * 4 + 8) {
+            mock.emit(ardia_engine::EngineEvent::TabWillClose {
+                tab: ardia_engine::EngineTabId::from_raw(4_000_000 + n).expect("tab"),
+            });
+        }
+        mock.emit(native_quit("terminateRequested", 1));
+        mock.emit(native_quit("terminateUnanswered", 1));
+        mock.emit(native_quit("terminateRequested", 2));
+        app.pump();
+        app.pump();
+        assert_eq!(
+            download_questions(&app),
+            [(1, true)],
+            "one question, for the native quit still waiting"
+        );
+        assert_eq!(
+            app.quit_attempt.lock().map(|attempt| attempt.native),
+            Some(2)
+        );
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        assert_eq!(terminate_answers_asked(&mock), [(true, 2)]);
     }
 
     #[test]

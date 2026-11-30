@@ -320,23 +320,72 @@ pub(crate) mod staged_copies {
         TEST_ROOT.with(|slot| *slot.borrow_mut() = Some(root));
     }
 
-    fn root() -> Option<PathBuf> {
+    enum Root {
+        NoUpdater,
+        Unknown,
+        At(PathBuf),
+    }
+
+    fn root() -> Root {
         #[cfg(test)]
         if let Some(root) = TEST_ROOT.with(|slot| slot.borrow().clone()) {
-            return Some(root);
+            return Root::At(root);
         }
-        let bundle = super::platform::info_string("CFBundleIdentifier")?;
-        let home = std::env::var_os("HOME")?;
-        Some(
+        let Some(bundle) = super::platform::info_string("CFBundleIdentifier") else {
+            return Root::NoUpdater;
+        };
+        if installs_as_another_user() {
+            return Root::Unknown;
+        }
+        let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+            return Root::Unknown;
+        };
+        Root::At(
             PathBuf::from(home)
                 .join("Library/Caches")
-                .join(bundle)
+                .join(cache_name(&bundle))
                 .join("org.sparkle-project.Sparkle/Installation"),
         )
     }
 
+    fn cache_name(bundle: &str) -> String {
+        if bundle.ends_with(".app") || bundle.ends_with(".APP") {
+            format!("{bundle}.sparkle")
+        } else {
+            bundle.to_owned()
+        }
+    }
+
+    fn installs_as_another_user() -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return true;
+        };
+        let Some(app) = exe
+            .ancestors()
+            .find(|folder| folder.extension().is_some_and(|ext| ext == "app"))
+        else {
+            return false;
+        };
+        let Some(parent) = app.parent() else {
+            return true;
+        };
+        !writable(parent)
+    }
+
+    fn writable(folder: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+            return false;
+        };
+        unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+    }
+
     pub fn present() -> Option<bool> {
-        root().map_or(Some(false), |root| present_under(&root))
+        match root() {
+            Root::NoUpdater => Some(false),
+            Root::Unknown => None,
+            Root::At(root) => present_under(&root),
+        }
     }
 
     pub fn present_under(root: &Path) -> Option<bool> {

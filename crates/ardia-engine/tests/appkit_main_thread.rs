@@ -515,6 +515,18 @@ mod appkit {
             unsafe { objc2::msg_send![super(this, base), applicationShouldTerminate: app] }
         }
 
+        pub extern "C-unwind" fn ask_plain_super(
+            this: *mut AnyObject,
+            _: Sel,
+            app: *mut AnyObject,
+        ) -> usize {
+            SUBCLASS_ASKED.fetch_add(1, Ordering::SeqCst);
+            let base = objc2::runtime::AnyClass::get(c"ArdiaPlainAppDelegate")
+                .expect("the plain base delegate class");
+            let this = unsafe { &*this };
+            unsafe { objc2::msg_send![super(this, base), applicationShouldTerminate: app] }
+        }
+
         pub extern "C-unwind" fn fail(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> usize {
             let reason = objc2_foundation::NSString::from_str("the delegate failed");
             let name = objc2_foundation::NSString::from_str("ArdiaDelegateFailure");
@@ -656,6 +668,55 @@ mod appkit {
         Ok(())
     }
 
+    fn a_subclass_asking_super_on_a_plain_delegate_quits_once_after_ardia(
+        mtm: MainThreadMarker,
+    ) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+
+        use objc2::ClassType;
+        use objc2::msg_send;
+        use objc2::runtime::{AnyClass, ClassBuilder, NSObject};
+
+        let app = NSApplication::sharedApplication(mtm);
+        platform::ask_before_terminating().map_err(|e| format!("installing: {e}"))?;
+        let plain: &AnyClass = AnyClass::get(c"ArdiaPlainAppDelegate").unwrap_or_else(|| {
+            ClassBuilder::new(c"ArdiaPlainAppDelegate", NSObject::class())
+                .expect("a fresh class")
+                .register()
+        });
+        let base: Retained<objc2::runtime::AnyObject> = unsafe { msg_send![plain, new] };
+        let _: () = unsafe { msg_send![&*app, setDelegate: &*base] };
+        let sub_class = delegate_class(
+            c"ArdiaPlainSuperAskingAppDelegate",
+            plain,
+            own_quit_answer::ask_plain_super,
+        );
+        let sub: Retained<objc2::runtime::AnyObject> = unsafe { msg_send![sub_class, new] };
+        let _: () = unsafe { msg_send![&*app, setDelegate: &*sub] };
+        own_quit_answer::SUBCLASS_ASKED.store(0, Ordering::SeqCst);
+        terminate_replies::LAST.store(-1, Ordering::SeqCst);
+        let reply: usize = unsafe { msg_send![&*sub, applicationShouldTerminate: &*app] };
+        ensure(
+            reply == 2,
+            format!("the subclass waits for Ardia, answered {reply}"),
+        )?;
+        platform::answer_terminate(true, 0).map_err(|e| format!("answering yes: {e}"))?;
+        let (sub_asked, last) = (
+            own_quit_answer::SUBCLASS_ASKED.load(Ordering::SeqCst),
+            terminate_replies::LAST.load(Ordering::SeqCst),
+        );
+        ensure(
+            sub_asked == 1 && last == 1,
+            format!(
+                "after Ardia's yes the super call through the added default answers Now instead of asking again (subclass {sub_asked}, replied {last})"
+            ),
+        )?;
+        let _: () = unsafe {
+            msg_send![&*app, setDelegate: std::ptr::null_mut::<objc2::runtime::AnyObject>()]
+        };
+        Ok(())
+    }
+
     fn an_answer_for_a_quit_that_already_ended_is_ignored(
         mtm: MainThreadMarker,
     ) -> Result<(), String> {
@@ -726,7 +787,7 @@ mod appkit {
             eprintln!("appkit checks need the main thread");
             return 1;
         };
-        let checks: [(&str, Check); 14] = [
+        let checks: [(&str, Check); 15] = [
             (
                 "a hosted quit asks the host with no app delegate and after one is set",
                 a_hosted_quit_asks_the_host_with_no_app_delegate_and_after_one_is_set,
@@ -742,6 +803,10 @@ mod appkit {
             (
                 "a delegate subclass that asks super answers once after Ardia",
                 a_delegate_subclass_that_asks_super_answers_once_after_ardia,
+            ),
+            (
+                "a subclass asking super on a plain delegate quits once after Ardia",
+                a_subclass_asking_super_on_a_plain_delegate_quits_once_after_ardia,
             ),
             (
                 "an answer for a quit that already ended is ignored",

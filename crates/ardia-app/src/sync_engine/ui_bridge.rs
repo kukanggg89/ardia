@@ -427,9 +427,19 @@ pub fn shutdown_by(
     if let Some(engine) = running(coordinator) {
         engine.host().stop_waiting_for_main();
     }
-    let cold_start = cold_start_finished_by(coordinator, leaving_time_to_save_choices(deadline));
+    let built_in_time =
+        cold_start_finished_by(coordinator, leaving_time_to_save_choices(deadline)).finished;
     let held = take_choices(coordinator);
-    let choices_saved = save_choices_then(coordinator, held, true);
+    let mut choices_saved = save_choices_then(coordinator, held.clone(), true);
+    let cold_start = if built_in_time {
+        ardia_state::settled::Settled::DONE
+    } else {
+        let late = cold_start_finished_by(coordinator, deadline);
+        if late.finished && !held.is_empty() {
+            choices_saved = save_choices_then(coordinator, held, true);
+        }
+        late
+    };
     let folders =
         shared_folders(coordinator).map_or(Settled::DONE, |shared| shared.stop_by(deadline));
     let engine = running(coordinator).map_or(Settled::DONE, |engine| engine.shutdown_by(deadline));
@@ -448,7 +458,14 @@ fn leaving_time_to_save_choices(deadline: std::time::Instant) -> std::time::Inst
 }
 
 pub fn note_cold_start_at_quit(coordinator: &AppCoordinator) {
-    if coordinator.bridge.lock().sync_init.built.is_some() {
+    let still_building = coordinator
+        .bridge
+        .lock()
+        .sync_init
+        .built
+        .as_ref()
+        .is_some_and(|built| matches!(built.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    if still_building {
         ardia_telemetry::counts::count(COLD_STARTS_PENDING_AT_QUIT);
     }
 }
