@@ -65,6 +65,9 @@ impl EngineFeed {
                 }
             }
             EngineEvent::QuitCancelled => shutting_down.store(false, Ordering::Release),
+            EngineEvent::MenuCommand { command, .. } if command == "terminateUnanswered" => {
+                shutting_down.store(false, Ordering::Release)
+            }
             _ => {}
         });
         let weak: Weak<EngineFeed> = Arc::downgrade(&feed);
@@ -797,11 +800,12 @@ impl AppCoordinator {
                     self.open_last_window_or_new(crate::last_window::LastWindowSource::Dock);
                 }
             }
-            EngineEvent::MenuCommand { command, .. } if command == "terminateRequested" => {
-                self.terminate_requested();
+            EngineEvent::MenuCommand { command, arg } if command == "terminateRequested" => {
+                self.terminate_requested(ardia_engine::native_quit(arg.as_deref()));
             }
-            EngineEvent::MenuCommand { command, .. } if command == "terminateUnanswered" => {
+            EngineEvent::MenuCommand { command, arg } if command == "terminateUnanswered" => {
                 ardia_telemetry::counts::count("system_quits_unanswered");
+                self.system_quit_unanswered(ardia_engine::native_quit(arg.as_deref()));
             }
             EngineEvent::MenuCommand { command, .. } if command == "closedForeignWindow" => {
                 ardia_telemetry::counts::count("menu_close_closed_key_window");
@@ -2145,6 +2149,13 @@ impl AppCoordinator {
                 crate::counted::Counted::under(crate::counted::token_of(stamp.as_deref()), event)
             })
             .collect();
+        let held_quit = held.iter().find_map(|event| match event.get() {
+            EngineEvent::MenuCommand { command, arg } if command == "terminateRequested" => {
+                Some(ardia_engine::native_quit(arg.as_deref()))
+            }
+            _ => None,
+        });
+        self.reconcile_system_quit(held_quit);
         let stale = self.bridge.lock().prompts.clear_requests();
         for tab in stale {
             self.publish_prompts(&tab);

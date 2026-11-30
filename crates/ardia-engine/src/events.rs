@@ -449,7 +449,9 @@ impl EngineEvent {
             CastDialog { dialog, .. } if dialog.open => PromptKey::CastDialog(dialog.id),
             ConfirmCloseWithDownloads { request, .. } => PromptKey::CloseWithDownloads(*request),
             TabOffered { offer } => PromptKey::TabOffer(named(&offer.id)?),
-            MenuCommand { command, .. } if command == "terminateRequested" => PromptKey::Terminate,
+            MenuCommand { command, arg } if command == "terminateRequested" => {
+                PromptKey::Terminate(native_quit(arg.as_deref()))
+            }
             _ => return None,
         })
     }
@@ -525,7 +527,11 @@ impl EngineEvent {
                 | TabOffered { .. }
                 | TabWillClose { .. }
                 | WindowClosed { .. }
-        ) || matches!(self, MenuCommand { command, .. } if command == "terminateRequested")
+        ) || matches!(
+            self,
+            MenuCommand { command, .. }
+                if command == "terminateRequested" || command == "terminateUnanswered"
+        )
     }
 
     fn merge_into(self, older: EngineEvent) -> EngineEvent {
@@ -578,12 +584,16 @@ pub enum PromptKey {
     CastDialog(i32),
     CloseWithDownloads(u64),
     TabOffer(String),
-    Terminate,
+    Terminate(u64),
+}
+
+pub fn native_quit(arg: Option<&str>) -> u64 {
+    arg.and_then(|arg| arg.parse().ok()).unwrap_or(0)
 }
 
 impl PromptKey {
     fn evictable(&self) -> bool {
-        !matches!(self, Self::CloseWithDownloads(_) | Self::Terminate)
+        !matches!(self, Self::CloseWithDownloads(_) | Self::Terminate(_))
     }
 }
 
@@ -610,6 +620,9 @@ impl OpenPrompts {
             CastDialog { dialog, .. } if !dialog.open => {
                 self.settle(&PromptKey::CastDialog(dialog.id));
             }
+            MenuCommand { command, arg } if command == "terminateUnanswered" => {
+                self.settle(&PromptKey::Terminate(native_quit(arg.as_deref())));
+            }
             TabWillClose { tab } => self.open.retain(|(_, open, _)| open.tab() != Some(*tab)),
             WindowClosed { window } => {
                 self.open
@@ -617,6 +630,10 @@ impl OpenPrompts {
             }
             _ => {
                 if let Some(key) = event.prompt() {
+                    if matches!(key, PromptKey::Terminate(_)) {
+                        self.open
+                            .retain(|(open, _, _)| !matches!(open, PromptKey::Terminate(_)));
+                    }
                     self.settle(&key);
                     if self.open.len() >= OPEN_PROMPT_LIMIT
                         && let Some(oldest) =
@@ -1872,8 +1889,27 @@ mod tests {
             EngineEvent::EventsDropped { resync: true, .. }
         ));
         assert_eq!(engine.events().open_prompts(), vec![asked]);
-        engine.answer_terminate(false).expect("answered");
+        engine.answer_terminate(false, 0).expect("answered");
         assert!(engine.events().open_prompts().is_empty());
+    }
+
+    #[test]
+    fn a_system_quit_the_watchdog_cancelled_is_no_longer_open() {
+        use crate::BrowserEngine;
+        let engine = crate::MockBrowserEngine::with_bus(EventBus::with_capacity(2));
+        engine.emit(EngineEvent::MenuCommand {
+            command: "terminateRequested".into(),
+            arg: None,
+        });
+        assert_eq!(engine.events().open_prompts().len(), 1);
+        engine.emit(EngineEvent::MenuCommand {
+            command: "terminateUnanswered".into(),
+            arg: None,
+        });
+        assert!(
+            engine.events().open_prompts().is_empty(),
+            "a resync doesn't replay a quit the bridge already cancelled"
+        );
     }
 
     #[test]

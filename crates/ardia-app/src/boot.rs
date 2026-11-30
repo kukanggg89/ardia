@@ -251,6 +251,7 @@ fn persist_and_stop_by(
             let _ = stored_tx.send(store.save_and_close_by(deadline));
         })
         .is_ok();
+    crate::sync_engine::ui_bridge::note_cold_start_at_quit(coordinator);
     let telemetry = start_telemetry_end(budget, deadline);
     use ardia_state::settled::Settled;
     let services = coordinator.stop_sync_by(deadline);
@@ -278,6 +279,7 @@ fn persist_and_stop_by(
         ardia_telemetry::counts::add(budget.failed_counter, 1);
     }
     if !finished {
+        ardia_telemetry::seal_writes_by(deadline);
         return;
     }
     coordinator.stop_extras();
@@ -291,6 +293,7 @@ fn persist_and_stop_by(
             );
         }
     }
+    ardia_telemetry::seal_writes_by(deadline);
 }
 
 pub fn end_if_undrained(drained: bool, end: impl FnOnce(i32)) {

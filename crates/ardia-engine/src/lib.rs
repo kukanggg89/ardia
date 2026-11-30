@@ -34,7 +34,7 @@ pub use commands::{
 pub use error::{EngineError, EngineResult};
 pub use events::{
     DEFAULT_EVENT_CAPACITY, EngineEvent, EventBus, EventStamp, EventSubscription,
-    OPEN_PROMPT_LIMIT, PromptKey, UrlSender,
+    OPEN_PROMPT_LIMIT, PromptKey, UrlSender, native_quit,
 };
 pub use launch::{LaunchOptions, is_background, merge_feature_lists};
 pub use mock::MockBrowserEngine;
@@ -339,8 +339,8 @@ pub trait BrowserEngine {
         self.global(GlobalCommand::AskBeforeTerminating)
     }
 
-    fn answer_terminate(&self, quit: bool) -> EngineResult<()> {
-        self.global(GlobalCommand::AnswerTerminate { quit })
+    fn answer_terminate(&self, quit: bool, asked: u64) -> EngineResult<()> {
+        self.global(GlobalCommand::AnswerTerminate { quit, asked })
     }
 
     fn resolve_close_with_downloads(&self, request: u64, close_anyway: bool) -> EngineResult<()> {

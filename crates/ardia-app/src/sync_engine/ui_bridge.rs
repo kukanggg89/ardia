@@ -23,6 +23,7 @@ pub struct SyncInit {
     building: bool,
     waiters: Vec<Waiter>,
     choices: Vec<SyncChoice>,
+    built: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 impl SyncInit {
@@ -321,6 +322,8 @@ fn warm(coordinator: &AppCoordinator) {
         }
         bridge.sync_init.building = true;
     }
+    let (built, built_wait) = std::sync::mpsc::channel::<()>();
+    coordinator.bridge.lock().sync_init.built = Some(built_wait);
     let scratch = coordinator.config.scratch;
     let store = coordinator.store.clone();
     let me = coordinator.weak();
@@ -328,6 +331,7 @@ fn warm(coordinator: &AppCoordinator) {
     let spawned = std::thread::Builder::new()
         .name("ardia-sync-init".into())
         .spawn(move || {
+            let _built = built;
             let started = std::time::Instant::now();
             let engine = SyncEngine::new(&data_dir, scratch, store.clone(), Some(me.clone()));
             ardia_telemetry::counts::counting_under(consent.clone(), || engine.prepare());
@@ -423,12 +427,49 @@ pub fn shutdown_by(
     if let Some(engine) = running(coordinator) {
         engine.host().stop_waiting_for_main();
     }
+    let cold_start = cold_start_finished_by(coordinator, leaving_time_to_save_choices(deadline));
     let held = take_choices(coordinator);
     let choices_saved = save_choices_then(coordinator, held, true);
     let folders =
         shared_folders(coordinator).map_or(Settled::DONE, |shared| shared.stop_by(deadline));
     let engine = running(coordinator).map_or(Settled::DONE, |engine| engine.shutdown_by(deadline));
-    Settled::of(true, choices_saved).and(folders).and(engine)
+    Settled::of(true, choices_saved)
+        .and(cold_start)
+        .and(folders)
+        .and(engine)
+}
+
+pub const COLD_STARTS_PENDING_AT_QUIT: &str = "sync_cold_inits_pending_at_quit";
+const CHOICES_SAVE_TIME: std::time::Duration = std::time::Duration::from_millis(250);
+
+fn leaving_time_to_save_choices(deadline: std::time::Instant) -> std::time::Instant {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    deadline - CHOICES_SAVE_TIME.min(left / 2)
+}
+
+pub fn note_cold_start_at_quit(coordinator: &AppCoordinator) {
+    if coordinator.bridge.lock().sync_init.built.is_some() {
+        ardia_telemetry::counts::count(COLD_STARTS_PENDING_AT_QUIT);
+    }
+}
+
+fn cold_start_finished_by(
+    coordinator: &AppCoordinator,
+    deadline: std::time::Instant,
+) -> ardia_state::settled::Settled {
+    use ardia_state::settled::Settled;
+    let Some(built) = coordinator.bridge.lock().sync_init.built.take() else {
+        return Settled::DONE;
+    };
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    match built.recv_timeout(left) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            log::warn!("[sync] sync was still getting ready at the quit deadline");
+            coordinator.bridge.lock().sync_init.built = Some(built);
+            Settled::RUNNING
+        }
+        _ => Settled::DONE,
+    }
 }
 
 pub fn shared_folders(

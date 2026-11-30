@@ -187,6 +187,32 @@ fn sync_that_gets_ready_after_quit_began_is_never_started() {
 }
 
 #[test]
+fn quitting_while_sync_still_gets_ready_waits_for_it_before_the_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("sync.json"),
+        enabled_doc(dir.path()).to_string(),
+    )
+    .unwrap();
+    let release = held_key(dir.path(), "dev");
+    let app = coordinator(dir.path());
+    app.set_sync_type("history".into(), false);
+    app.hold_for_quit();
+    let held = ui_bridge::shutdown_by(&app, Instant::now() + Duration::from_millis(200));
+    assert!(
+        !held.finished,
+        "a cold start still reading sync.json is unfinished work for the drain"
+    );
+    drop(release);
+    let done = ui_bridge::shutdown_by(&app, Instant::now() + Duration::from_secs(10));
+    assert!(
+        done.finished,
+        "once the cold start is built the drain finishes, so nothing it builds writes after the fence"
+    );
+    app.begin_shutdown();
+}
+
+#[test]
 fn a_sync_choice_made_while_sync_gets_ready_reaches_the_engine() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

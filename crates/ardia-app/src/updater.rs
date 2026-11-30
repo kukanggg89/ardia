@@ -281,6 +281,153 @@ thread_local! {
     static FEED: RefCell<Option<String>> = const { RefCell::new(None) };
     static FOLLOW_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ANSWERING: RefCell<Option<(String, StagedAction)>> = const { RefCell::new(None) };
+    static SKIP_SENT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub const REJECTED_UPDATE_HOLD: Duration = Duration::from_secs(8);
+
+pub fn rejected_update_outstanding() -> bool {
+    let dropping = STAGED_ACTION
+        .with(|action| matches!(action.borrow().as_ref(), Some((_, StagedAction::Drop))));
+    let checking = READING.with(|reading| reading.borrow().is_some())
+        && STAGED.with(|staged| staged.borrow().is_some());
+    dropping || checking || skip_unconfirmed()
+}
+
+fn skip_unconfirmed() -> bool {
+    if SKIP_SENT.with(|sent| sent.borrow().is_none()) {
+        return false;
+    }
+    if staged_copies::present() == Some(false) {
+        SKIP_SENT.with(|sent| *sent.borrow_mut() = None);
+        return false;
+    }
+    true
+}
+
+pub(crate) mod staged_copies {
+    use std::path::{Path, PathBuf};
+
+    const DEPTH: usize = 4;
+
+    #[cfg(test)]
+    thread_local! {
+        static TEST_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub fn under_for_test(root: PathBuf) {
+        TEST_ROOT.with(|slot| *slot.borrow_mut() = Some(root));
+    }
+
+    fn root() -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(root) = TEST_ROOT.with(|slot| slot.borrow().clone()) {
+            return Some(root);
+        }
+        let bundle = super::platform::info_string("CFBundleIdentifier")?;
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join("Library/Caches")
+                .join(bundle)
+                .join("org.sparkle-project.Sparkle/Installation"),
+        )
+    }
+
+    pub fn present() -> Option<bool> {
+        root().map_or(Some(false), |root| present_under(&root))
+    }
+
+    pub fn present_under(root: &Path) -> Option<bool> {
+        match std::fs::symlink_metadata(root) {
+            Err(problem) if problem.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+            Ok(meta) if !meta.is_dir() => None,
+            Ok(_) => app_inside(root, DEPTH),
+        }
+    }
+
+    fn app_inside(folder: &Path, depth: usize) -> Option<bool> {
+        let entries = match std::fs::read_dir(folder) {
+            Err(problem) if problem.kind() == std::io::ErrorKind::NotFound => return Some(false),
+            Err(_) => return None,
+            Ok(entries) => entries,
+        };
+        let mut blind = false;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                blind = true;
+                continue;
+            };
+            let Ok(kind) = entry.file_type() else {
+                blind = true;
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().is_some_and(|extension| extension == "app") {
+                return Some(true);
+            }
+            if depth > 1 {
+                match app_inside(&path, depth - 1) {
+                    Some(true) => return Some(true),
+                    None => blind = true,
+                    Some(false) => {}
+                }
+            }
+        }
+        (!blind).then_some(false)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_staged_copy_is_found_until_sparkle_removes_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("Installation");
+            assert_eq!(
+                present_under(&root),
+                Some(false),
+                "no folder, nothing staged"
+            );
+            let copy = root.join("abc").join("1").join("Ardia.app");
+            std::fs::create_dir_all(copy.join("Contents")).unwrap();
+            assert_eq!(present_under(&root), Some(true));
+            std::fs::remove_dir_all(root.join("abc")).unwrap();
+            assert_eq!(present_under(&root), Some(false));
+            std::fs::write(root.join("note.app"), b"").unwrap();
+            assert_eq!(
+                present_under(&root),
+                Some(false),
+                "a file named .app isn't a copy"
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+            std::fs::write(&root, b"").unwrap();
+            assert_eq!(
+                present_under(&root),
+                None,
+                "a root that isn't a folder can't be read"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn reject_staged_for_test(build: &str) {
+    STAGED.with(|staged| {
+        *staged.borrow_mut() = Some(Staged {
+            build: build.to_owned(),
+            shown: build.to_owned(),
+            channel: None,
+        })
+    });
+    STAGED_ACTION
+        .with(|action| *action.borrow_mut() = Some((build.to_owned(), StagedAction::Drop)));
 }
 
 pub fn staged() -> Option<Staged> {
@@ -324,6 +471,7 @@ pub fn answer_for_staged(
             );
             answered(build);
             STAGED.with(|staged| *staged.borrow_mut() = None);
+            SKIP_SENT.with(|sent| *sent.borrow_mut() = Some(build.to_owned()));
             set_pending(None);
             FOLLOW_UP.with(|follow| follow.set(true));
             if !allowed && user_initiated {

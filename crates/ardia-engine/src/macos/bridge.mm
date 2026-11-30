@@ -103,6 +103,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <map>
+#include <set>
 #include <pthread.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -379,8 +380,55 @@ uint64_t gTerminateAsked = 0;
 uint64_t gTerminateAsks = 0;
 double gTerminateCheckSeconds = 30;
 
-void AnswerTerminate(bool quit) {
+using TerminateReply = NSApplicationTerminateReply (*)(id, SEL, NSApplication *);
+
+std::set<IMP> &TerminateWrappers() {
+  static std::set<IMP> wrappers;
+  return wrappers;
+}
+
+id gTerminateDelegate = nil;
+IMP gTerminateDelegateAnswer = nullptr;
+bool gAnsweringTerminate = false;
+
+NSString *NativeQuit(uint64_t asked) {
+  return [NSString stringWithFormat:@"%llu", (unsigned long long)asked];
+}
+
+NSApplicationTerminateReply DelegateAnswer(IMP own, id delegate, uint64_t answering) {
+  gAnsweringTerminate = true;
+  @try {
+    const NSApplicationTerminateReply reply =
+        reinterpret_cast<TerminateReply>(own)(delegate, @selector(applicationShouldTerminate:), NSApp);
+    gAnsweringTerminate = false;
+    return reply;
+  } @catch (NSException *exception) {
+    gAnsweringTerminate = false;
+    NSLog(@"[ardia-engine] the app delegate failed answering the system quit, so it is cancelled: %@",
+          exception.reason);
+    [NSApp replyToApplicationShouldTerminate:NO];
+    Emit(@{@"event" : @"menuCommand", @"command" : @"terminateUnanswered", @"arg" : NativeQuit(answering)});
+    @throw;
+  }
+}
+
+void AnswerTerminate(bool quit, uint64_t asked) {
+  if (asked != 0 && asked != gTerminateAsked) {
+    NSLog(@"[ardia-engine] an answer for a system quit that already ended was ignored");
+    return;
+  }
+  const uint64_t answering = gTerminateAsked;
   gTerminateAsked = 0;
+  id delegate = gTerminateDelegate;
+  IMP own = gTerminateDelegateAnswer;
+  gTerminateDelegate = nil;
+  gTerminateDelegateAnswer = nullptr;
+  if (quit && delegate && own) {
+    const NSApplicationTerminateReply reply = DelegateAnswer(own, delegate, answering);
+    if (reply == NSTerminateLater) return;
+    [NSApp replyToApplicationShouldTerminate:reply == NSTerminateNow];
+    return;
+  }
   [NSApp replyToApplicationShouldTerminate:quit];
 }
 
@@ -390,8 +438,8 @@ void CheckTerminateHeld(uint64_t asked) {
                    if (gTerminateAsked != asked) return;
                    if (Decide(@{@"question" : @"holdsTerminate"}, false)) return CheckTerminateHeld(asked);
                    NSLog(@"[ardia-engine] nothing is answering the system quit, so it is cancelled");
-                   AnswerTerminate(false);
-                   Emit(@{@"event" : @"menuCommand", @"command" : @"terminateUnanswered"});
+                   AnswerTerminate(false, asked);
+                   Emit(@{@"event" : @"menuCommand", @"command" : @"terminateUnanswered", @"arg" : NativeQuit(asked)});
                  });
 }
 
@@ -399,9 +447,22 @@ NSApplicationTerminateReply AskHostBeforeTerminating(id, SEL, NSApplication *) {
   if (!Hosted() || !gHost.event) return NSTerminateNow;
   const uint64_t asked = ++gTerminateAsks;
   gTerminateAsked = asked;
-  Emit(@{@"event" : @"menuCommand", @"command" : @"terminateRequested"});
+  Emit(@{@"event" : @"menuCommand", @"command" : @"terminateRequested", @"arg" : NativeQuit(asked)});
   CheckTerminateHeld(asked);
   return NSTerminateLater;
+}
+
+IMP AskHostBefore(IMP own) {
+  const IMP wrapper = imp_implementationWithBlock(^NSApplicationTerminateReply(id delegate, NSApplication *app) {
+    const SEL cmd = @selector(applicationShouldTerminate:);
+    if (gAnsweringTerminate || !Hosted() || !gHost.event)
+      return reinterpret_cast<TerminateReply>(own)(delegate, cmd, app);
+    gTerminateDelegate = delegate;
+    gTerminateDelegateAnswer = own;
+    return AskHostBeforeTerminating(delegate, cmd, app);
+  });
+  TerminateWrappers().insert(wrapper);
+  return wrapper;
 }
 
 IMP gSetAppDelegate = nullptr;
@@ -410,10 +471,16 @@ bool gAskHostBeforeTerminating = false;
 bool AsksHostBeforeTerminating(id delegate) {
   if (!delegate) return false;
   const IMP asks = reinterpret_cast<IMP>(AskHostBeforeTerminating);
+  const SEL cmd = @selector(applicationShouldTerminate:);
   Class cls = object_getClass(delegate);
-  Method method = class_getInstanceMethod(cls, @selector(applicationShouldTerminate:));
-  if (!method) return class_addMethod(cls, @selector(applicationShouldTerminate:), asks, "Q@:@");
-  return method_getImplementation(method) == asks;
+  Method method = class_getInstanceMethod(cls, cmd);
+  if (!method) return class_addMethod(cls, cmd, asks, "Q@:@");
+  const IMP current = method_getImplementation(method);
+  if (current == asks || TerminateWrappers().count(current)) return true;
+  const IMP wrapper = AskHostBefore(current);
+  if (!class_addMethod(cls, cmd, wrapper, method_getTypeEncoding(method)))
+    method_setImplementation(class_getInstanceMethod(cls, cmd), wrapper);
+  return true;
 }
 
 id HostAppDelegate() {
@@ -426,7 +493,7 @@ void SetAppDelegateAskingHost(id app, SEL cmd, id delegate) {
   const bool asks = AsksHostBeforeTerminating(delegate);
   reinterpret_cast<void (*)(id, SEL, id)>(gSetAppDelegate)(app, cmd, delegate);
   if (gAskHostBeforeTerminating && !asks)
-    NSLog(@"[ardia-engine] the new app delegate answers quits itself, so a system quit won't ask Ardia first");
+    NSLog(@"[ardia-engine] the new app delegate couldn't be made to ask Ardia before a system quit");
 }
 
 bool AskBeforeTerminating() {
@@ -1919,7 +1986,7 @@ NSDictionary<NSString *, EngineOp> *EngineOps() {
         return nil;
       },
       @"answerTerminate" : ^id(ArdiaCoreEngine *, NSDictionary *a) {
-        AnswerTerminate(Flag(a, @"quit"));
+        AnswerTerminate(Flag(a, @"quit"), Ident(a, @"asked"));
         return nil;
       },
       @"resolveCloseWithDownloads" : ^id(ArdiaCoreEngine *, NSDictionary *a) {
@@ -3331,6 +3398,15 @@ extern "C" ArdiaBridgeStatus ardia_bridge_ask_before_terminating(void) {
   return Guarded([&]() -> ArdiaBridgeStatus {
     if (!NSApp) return ARDIA_BRIDGE_NOT_STARTED;
     return AskBeforeTerminating() ? ARDIA_BRIDGE_OK : ARDIA_BRIDGE_FAILED;
+  });
+}
+
+extern "C" ArdiaBridgeStatus ardia_bridge_answer_terminate(bool quit, uint64_t asked) {
+  if (!NSThread.isMainThread) return ARDIA_BRIDGE_WRONG_THREAD;
+  return Guarded([&]() -> ArdiaBridgeStatus {
+    if (!NSApp) return ARDIA_BRIDGE_NOT_STARTED;
+    AnswerTerminate(quit, asked);
+    return ARDIA_BRIDGE_OK;
   });
 }
 

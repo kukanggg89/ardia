@@ -77,6 +77,9 @@ pub(crate) struct QuitAttempt {
     pub downloads_confirmed: bool,
     pub terminate_answered: bool,
     pub handed_to_engine: bool,
+    pub answer_failed: bool,
+    pub native: u64,
+    pub update_hold_until: Option<std::time::Instant>,
 }
 
 static QUIT_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
@@ -288,6 +291,12 @@ pub(crate) struct EngineSide {
     parked: Vec<LocalTask>,
 }
 
+const UPDATE_HOLD_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
+
+pub const QUITS_HELD_FOR_REJECTED_UPDATE: &str = "quits_held_for_rejected_update";
+pub const QUIT_HOLDS_FOR_UPDATES_TIMED_OUT: &str = "quit_holds_for_rejected_update_timed_out";
+pub const QUITS_FOR_ENDED_NATIVE_QUITS: &str = "system_quits_dropped_for_an_ended_native_quit";
+
 pub struct AppCoordinator {
     me: Weak<AppCoordinator>,
     pub(crate) store: Arc<BrowserStore>,
@@ -305,6 +314,7 @@ pub struct AppCoordinator {
     pub(crate) shows_windows_before_tabs: AtomicBool,
     pub(crate) shutting_down: Arc<AtomicBool>,
     pub(crate) quit_attempt: Mutex<Option<QuitAttempt>>,
+    native_quit: AtomicU64,
     pub(crate) started: AtomicBool,
     pending_urls: Mutex<Vec<crate::counted::Counted<(String, Batch)>>>,
     link_batches: Mutex<crate::links::LinkBatches>,
@@ -385,6 +395,7 @@ impl AppCoordinator {
             shows_windows_before_tabs: AtomicBool::new(false),
             shutting_down,
             quit_attempt: Mutex::new(None),
+            native_quit: AtomicU64::new(0),
             started: AtomicBool::new(false),
             pending_urls: Mutex::new(Vec::new()),
             link_batches: Mutex::new(crate::links::LinkBatches::default()),
@@ -1868,10 +1879,18 @@ impl AppCoordinator {
     }
 
     pub(crate) fn claim_quit_attempt(&self, from_system: bool) -> Option<u64> {
+        let native = if from_system {
+            self.native_quit.load(Ordering::Acquire)
+        } else {
+            0
+        };
         let mut attempt = self.quit_attempt.lock();
         match attempt.as_mut() {
             Some(pending) => {
                 pending.from_system |= from_system;
+                if from_system {
+                    pending.native = native;
+                }
                 None
             }
             None => {
@@ -1882,6 +1901,9 @@ impl AppCoordinator {
                     downloads_confirmed: false,
                     terminate_answered: false,
                     handed_to_engine: false,
+                    answer_failed: false,
+                    native,
+                    update_hold_until: None,
                 });
                 Some(id)
             }
@@ -1911,6 +1933,77 @@ impl AppCoordinator {
     }
 
     fn finish_quit(&self) {
+        if !crate::updater::rejected_update_outstanding() {
+            return self.finish_quit_now();
+        }
+        let held = match self.quit_attempt.lock().as_mut() {
+            None => None,
+            Some(attempt) if attempt.update_hold_until.is_some() => return,
+            Some(attempt) => {
+                attempt.update_hold_until =
+                    Some(std::time::Instant::now() + crate::updater::REJECTED_UPDATE_HOLD);
+                Some(attempt.id)
+            }
+        };
+        let Some(attempt) = held else {
+            return self.finish_quit_now();
+        };
+        ardia_telemetry::counts::count(QUITS_HELD_FOR_REJECTED_UPDATE);
+        log::info!("[updater] quitting waits for the rejected update to be cancelled");
+        self.check_update_hold_later(attempt);
+    }
+
+    fn check_update_hold_later(&self, attempt: u64) {
+        let scheduled = self.later_under(
+            "ardia-quit-update-hold",
+            crate::counted::token(),
+            UPDATE_HOLD_CHECK,
+            move |coordinator| coordinator.check_update_hold(attempt, std::time::Instant::now()),
+        );
+        if !scheduled {
+            log::warn!(
+                "[updater] the quit couldn't wait for the rejected update, so it goes ahead"
+            );
+            self.release_update_hold(attempt);
+        }
+    }
+
+    pub(crate) fn check_update_hold(&self, attempt: u64, now: std::time::Instant) {
+        let until = self
+            .quit_attempt
+            .lock()
+            .as_ref()
+            .filter(|held| held.id == attempt)
+            .and_then(|held| held.update_hold_until);
+        let Some(until) = until else {
+            return;
+        };
+        if crate::updater::rejected_update_outstanding() {
+            if now < until {
+                return self.check_update_hold_later(attempt);
+            }
+            ardia_telemetry::counts::count(QUIT_HOLDS_FOR_UPDATES_TIMED_OUT);
+            log::warn!(
+                "[updater] Sparkle didn't drop the rejected update before the quit deadline; quitting, and it may install"
+            );
+        }
+        self.release_update_hold(attempt);
+    }
+
+    fn release_update_hold(&self, attempt: u64) {
+        let released = match self.quit_attempt.lock().as_mut() {
+            Some(held) if held.id == attempt && held.update_hold_until.is_some() => {
+                held.update_hold_until = None;
+                true
+            }
+            _ => false,
+        };
+        if released {
+            self.finish_quit_now();
+        }
+    }
+
+    fn finish_quit_now(&self) {
         let from_system = self.quit_attempt.lock().as_mut().is_some_and(|attempt| {
             attempt.handed_to_engine = true;
             attempt.from_system
@@ -1926,14 +2019,51 @@ impl AppCoordinator {
     }
 
     pub(crate) fn answer_terminate(&self, quit: bool) {
-        if let Some(attempt) = self.quit_attempt.lock().as_mut() {
-            attempt.terminate_answered = true;
-        }
+        let asked = match self.quit_attempt.lock().as_mut() {
+            Some(attempt) => {
+                attempt.terminate_answered = true;
+                attempt.native
+            }
+            None => 0,
+        };
+        let asked = match asked {
+            0 => self.native_quit.load(Ordering::Acquire),
+            asked => asked,
+        };
+        let _ = self
+            .native_quit
+            .compare_exchange(asked, 0, Ordering::AcqRel, Ordering::Acquire);
         if let Some(engine) = self.engine()
-            && let Err(problem) = engine.answer_terminate(quit)
+            && let Err(problem) = engine.answer_terminate(quit, asked)
         {
             ardia_telemetry::counts::count("system_quit_answers_failed");
             log::error!("the system quit couldn't be answered: {problem}");
+            if let Some(attempt) = self.quit_attempt.lock().as_mut() {
+                attempt.answer_failed = true;
+            }
+        }
+    }
+
+    pub(crate) fn reconcile_system_quit(&self, held: Option<u64>) {
+        let Some(asked) = held else {
+            self.native_quit.store(0, Ordering::Release);
+            let mut attempt = self.quit_attempt.lock();
+            if attempt.is_some_and(|attempt| attempt.from_system && attempt.answer_failed) {
+                attempt.take();
+            }
+            return;
+        };
+        self.native_quit.store(asked, Ordering::Release);
+        self.forget_quit_for_another_native(asked);
+    }
+
+    fn forget_quit_for_another_native(&self, asked: u64) {
+        let mut attempt = self.quit_attempt.lock();
+        if attempt.is_some_and(|attempt| {
+            attempt.from_system && attempt.native != 0 && attempt.native != asked
+        }) {
+            ardia_telemetry::counts::count(QUITS_FOR_ENDED_NATIVE_QUITS);
+            attempt.take();
         }
     }
 
@@ -1963,6 +2093,18 @@ impl AppCoordinator {
         }
     }
 
+    pub(crate) fn system_quit_unanswered(&self, asked: u64) {
+        let _ = self
+            .native_quit
+            .compare_exchange(asked, 0, Ordering::AcqRel, Ordering::Acquire);
+        let mut attempt = self.quit_attempt.lock();
+        if attempt.is_some_and(|attempt| {
+            attempt.from_system && (asked == 0 || attempt.native == 0 || attempt.native == asked)
+        }) {
+            attempt.take();
+        }
+    }
+
     pub(crate) fn quit_cancelled_by_engine(&self) {
         let mut attempt = self.quit_attempt.lock();
         if attempt.is_some_and(|attempt| attempt.handed_to_engine) {
@@ -1970,7 +2112,9 @@ impl AppCoordinator {
         }
     }
 
-    pub(crate) fn terminate_requested(&self) {
+    pub(crate) fn terminate_requested(&self, asked: u64) {
+        self.native_quit.store(asked, Ordering::Release);
+        self.forget_quit_for_another_native(asked);
         if self.is_shutting_down() {
             return self.answer_terminate(true);
         }
@@ -4457,6 +4601,217 @@ mod tests {
         assert!(!holds_terminate(&app), "a declined quit isn't held");
     }
 
+    #[test]
+    fn a_system_quit_the_watchdog_cancelled_never_comes_back_after_a_resync() {
+        let (app, mock) = quitting_app();
+        mock.emit(system_quit());
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        mock.refuse_terminate_answers(true);
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        mock.refuse_terminate_answers(false);
+        mock.emit(ardia_engine::EngineEvent::MenuCommand {
+            command: "terminateUnanswered".into(),
+            arg: None,
+        });
+        for n in 0..(ardia_engine::DEFAULT_EVENT_CAPACITY as u64 * 4 + 8) {
+            mock.emit(ardia_engine::EngineEvent::TabWillClose {
+                tab: ardia_engine::EngineTabId::from_raw(2_000_000 + n).expect("tab"),
+            });
+        }
+        app.pump();
+        assert!(
+            mock.events().open_prompts().is_empty(),
+            "the cancelled quit isn't replayed by the resync"
+        );
+        assert_eq!(download_questions(&app), []);
+        let answered = terminate_answers(&mock).len();
+        app.request_quit_from_user();
+        assert_eq!(
+            download_questions(&app),
+            [(1, true)],
+            "the next quit asks afresh instead of joining the cancelled one"
+        );
+        app.quit_with_downloads_declined(current_attempt(&app));
+        assert_eq!(
+            terminate_answers(&mock).len(),
+            answered,
+            "the engine isn't answered for the quit it already cancelled"
+        );
+    }
+
+    fn native_quit(command: &str, asked: u64) -> ardia_engine::EngineEvent {
+        ardia_engine::EngineEvent::MenuCommand {
+            command: command.into(),
+            arg: Some(asked.to_string()),
+        }
+    }
+
+    fn terminate_answers_asked(mock: &ardia_engine::MockBrowserEngine) -> Vec<(bool, u64)> {
+        mock.calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                ardia_engine::mock::MockCall::Global(
+                    ardia_engine::GlobalCommand::AnswerTerminate { quit, asked },
+                ) => Some((quit, asked)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_new_system_quit_after_a_cancelled_one_asks_afresh_after_a_resync() {
+        let (app, mock) = quitting_app();
+        mock.emit(native_quit("terminateRequested", 1));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        mock.refuse_terminate_answers(true);
+        let failed = current_attempt(&app);
+        app.quit_with_downloads_confirmed(failed);
+        mock.refuse_terminate_answers(false);
+        mock.emit(native_quit("terminateUnanswered", 1));
+        mock.emit(native_quit("terminateRequested", 2));
+        for n in 0..(ardia_engine::DEFAULT_EVENT_CAPACITY as u64 * 4 + 8) {
+            mock.emit(ardia_engine::EngineEvent::TabWillClose {
+                tab: ardia_engine::EngineTabId::from_raw(3_000_000 + n).expect("tab"),
+            });
+        }
+        app.pump();
+        assert_ne!(
+            current_attempt(&app),
+            failed,
+            "the new system quit doesn't join the attempt whose answer failed"
+        );
+        assert_eq!(
+            download_questions(&app),
+            [(1, true)],
+            "the new system quit asks afresh"
+        );
+        app.quit_with_downloads_confirmed(current_attempt(&app));
+        assert_eq!(
+            terminate_answers_asked(&mock).last(),
+            Some(&(true, 2)),
+            "the answer names the native quit it is for"
+        );
+    }
+
+    #[test]
+    fn an_answer_names_the_native_quit_and_a_cancel_for_another_leaves_the_attempt() {
+        let (app, mock) = quitting_app();
+        mock.emit(native_quit("terminateRequested", 5));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        let attempt = current_attempt(&app);
+        mock.emit(native_quit("terminateUnanswered", 4));
+        app.pump();
+        assert_eq!(
+            current_attempt(&app),
+            attempt,
+            "a cancel for an older native quit doesn't end this one"
+        );
+        app.quit_with_downloads_confirmed(attempt);
+        assert_eq!(terminate_answers_asked(&mock), [(true, 5)]);
+    }
+
+    fn plain_app() -> Arc<AppCoordinator> {
+        let store = Arc::new(BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("unit"),
+        ));
+        let engine: Arc<dyn BrowserEngine> = Arc::new(ardia_engine::MockBrowserEngine::started());
+        let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
+        app.start();
+        app.pump();
+        app.take_effects();
+        app
+    }
+
+    fn quits(app: &AppCoordinator) -> bool {
+        app.take_effects().contains(&ShellEffect::Quit)
+    }
+
+    #[test]
+    fn a_quit_waits_until_sparkle_has_dropped_the_rejected_staged_copy() {
+        let caches = tempfile::tempdir().unwrap();
+        let copy = caches.path().join("abc").join("Ardia.app");
+        std::fs::create_dir_all(&copy).unwrap();
+        crate::updater::staged_copies::under_for_test(caches.path().to_path_buf());
+        crate::updater::reject_staged_for_test("100");
+        let app = plain_app();
+        let asked = std::time::Instant::now();
+        app.request_quit_from_user();
+        assert!(
+            !quits(&app),
+            "quitting waits while the rejected update is still to be skipped"
+        );
+        let attempt = current_attempt(&app);
+        assert!(matches!(
+            crate::updater::answer_for_staged("100", "1.0", None, false),
+            crate::updater::StagedAnswer::Skip
+        ));
+        app.check_update_hold(attempt, asked);
+        assert!(
+            !quits(&app),
+            "Sparkle was told to skip, but its staged copy is still there"
+        );
+        std::fs::remove_dir_all(caches.path().join("abc")).unwrap();
+        app.check_update_hold(attempt, asked);
+        assert!(
+            quits(&app),
+            "once the staged copy is gone, the quit goes ahead"
+        );
+        assert!(!crate::updater::rejected_update_outstanding());
+    }
+
+    #[test]
+    fn a_quit_held_for_a_rejected_update_goes_ahead_at_its_deadline() {
+        let caches = tempfile::tempdir().unwrap();
+        crate::updater::staged_copies::under_for_test(caches.path().to_path_buf());
+        crate::updater::reject_staged_for_test("100");
+        let app = plain_app();
+        app.request_quit_from_user();
+        let attempt = current_attempt(&app);
+        app.check_update_hold(attempt, std::time::Instant::now());
+        assert!(!quits(&app));
+        app.check_update_hold(
+            attempt,
+            std::time::Instant::now() + crate::updater::REJECTED_UPDATE_HOLD,
+        );
+        assert!(quits(&app), "the hold ends at its deadline");
+        app.check_update_hold(
+            attempt,
+            std::time::Instant::now() + crate::updater::REJECTED_UPDATE_HOLD,
+        );
+        assert!(!quits(&app), "a late check doesn't quit a second time");
+    }
+
+    #[test]
+    fn a_hold_for_a_quit_that_ended_never_moves_another_quit() {
+        let caches = tempfile::tempdir().unwrap();
+        crate::updater::staged_copies::under_for_test(caches.path().to_path_buf());
+        crate::updater::reject_staged_for_test("100");
+        let app = plain_app();
+        app.request_quit_from_user();
+        let ended = current_attempt(&app);
+        app.end_quit_attempt(ended);
+        app.request_quit_from_user();
+        let next = current_attempt(&app);
+        assert_ne!(next, ended);
+        crate::updater::answer_for_staged("100", "1.0", None, false);
+        app.check_update_hold(ended, std::time::Instant::now());
+        assert!(
+            !quits(&app),
+            "the ended quit's check doesn't move the new one"
+        );
+        app.check_update_hold(next, std::time::Instant::now());
+        assert!(quits(&app));
+    }
+
     fn current_attempt(app: &AppCoordinator) -> u64 {
         app.quit_attempt.lock().map_or(0, |attempt| attempt.id)
     }
@@ -4494,7 +4849,7 @@ mod tests {
             .into_iter()
             .filter_map(|call| match call {
                 ardia_engine::mock::MockCall::Global(
-                    ardia_engine::GlobalCommand::AnswerTerminate { quit },
+                    ardia_engine::GlobalCommand::AnswerTerminate { quit, .. },
                 ) => Some(quit),
                 _ => None,
             })

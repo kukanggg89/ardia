@@ -307,6 +307,7 @@ pub enum GlobalCommand {
     AskBeforeTerminating,
     AnswerTerminate {
         quit: bool,
+        asked: u64,
     },
 }
 
@@ -351,7 +352,7 @@ impl GlobalCommand {
             Self::ResolveCloseWithDownloads { request, .. } => {
                 PromptKey::CloseWithDownloads(*request)
             }
-            Self::AnswerTerminate { .. } => PromptKey::Terminate,
+            Self::AnswerTerminate { asked, .. } => PromptKey::Terminate(*asked),
             _ => return None,
         })
     }
