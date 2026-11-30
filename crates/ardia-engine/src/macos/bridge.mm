@@ -426,7 +426,10 @@ void AnswerTerminate(bool quit, uint64_t asked) {
   if (quit && delegate && own) {
     const NSApplicationTerminateReply reply = DelegateAnswer(own, delegate, answering);
     if (reply == NSTerminateLater) return;
-    [NSApp replyToApplicationShouldTerminate:reply == NSTerminateNow];
+    const bool quits = reply == NSTerminateNow;
+    [NSApp replyToApplicationShouldTerminate:quits];
+    if (!quits)
+      Emit(@{@"event" : @"menuCommand", @"command" : @"terminateUnanswered", @"arg" : NativeQuit(answering)});
     return;
   }
   [NSApp replyToApplicationShouldTerminate:quit];

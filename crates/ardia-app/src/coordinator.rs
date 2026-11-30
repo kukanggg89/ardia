@@ -4735,6 +4735,30 @@ mod tests {
     }
 
     #[test]
+    fn a_system_quit_the_delegate_cancelled_after_our_yes_never_swallows_the_next_quit() {
+        let (app, mock) = quitting_app();
+        mock.emit(native_quit("terminateRequested", 9));
+        app.pump();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        let answered = current_attempt(&app);
+        app.quit_with_downloads_confirmed(answered);
+        assert_eq!(terminate_answers_asked(&mock), [(true, 9)]);
+        mock.emit(native_quit("terminateUnanswered", 9));
+        app.pump();
+        app.request_quit_from_user();
+        assert_ne!(
+            current_attempt(&app),
+            answered,
+            "the next quit is a fresh attempt"
+        );
+        assert_eq!(
+            download_questions(&app),
+            [(1, true)],
+            "the next quit asks instead of joining the cancelled one"
+        );
+    }
+
+    #[test]
     fn an_answer_names_the_native_quit_and_a_cancel_for_another_leaves_the_attempt() {
         let (app, mock) = quitting_app();
         mock.emit(native_quit("terminateRequested", 5));

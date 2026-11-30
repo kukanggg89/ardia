@@ -527,6 +527,15 @@ mod appkit {
             unsafe { objc2::msg_send![super(this, base), applicationShouldTerminate: app] }
         }
 
+        pub extern "C-unwind" fn answer_cancel(
+            _: *mut AnyObject,
+            _: Sel,
+            _: *mut AnyObject,
+        ) -> usize {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+
         pub extern "C-unwind" fn fail(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> usize {
             let reason = objc2_foundation::NSString::from_str("the delegate failed");
             let name = objc2_foundation::NSString::from_str("ArdiaDelegateFailure");
@@ -743,6 +752,44 @@ mod appkit {
         )
     }
 
+    fn a_delegate_that_cancels_after_ardia_says_yes_stops_the_quit(
+        mtm: MainThreadMarker,
+    ) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+
+        use objc2::ClassType;
+        use objc2::msg_send;
+        use objc2::runtime::NSObject;
+
+        let app = NSApplication::sharedApplication(mtm);
+        platform::ask_before_terminating().map_err(|e| format!("installing: {e}"))?;
+        let class = delegate_class(
+            c"ArdiaCancellingAppDelegate",
+            NSObject::class(),
+            own_quit_answer::answer_cancel,
+        );
+        let cancelling: Retained<objc2::runtime::AnyObject> = unsafe { msg_send![class, new] };
+        let _: () = unsafe { msg_send![&*app, setDelegate: &*cancelling] };
+        own_quit_answer::ASKED.store(0, Ordering::SeqCst);
+        terminate_replies::LAST.store(-1, Ordering::SeqCst);
+        let reply: usize = unsafe { msg_send![&*cancelling, applicationShouldTerminate: &*app] };
+        ensure(reply == 2, format!("terminate waits, answered {reply}"))?;
+        platform::answer_terminate(true, 0).map_err(|e| format!("answering yes: {e}"))?;
+        ensure(
+            own_quit_answer::ASKED.load(Ordering::SeqCst) == 1
+                && terminate_replies::LAST.load(Ordering::SeqCst) == 0,
+            format!(
+                "the delegate's own Cancel stops the quit (asked {}, replied {})",
+                own_quit_answer::ASKED.load(Ordering::SeqCst),
+                terminate_replies::LAST.load(Ordering::SeqCst)
+            ),
+        )?;
+        let _: () = unsafe {
+            msg_send![&*app, setDelegate: std::ptr::null_mut::<objc2::runtime::AnyObject>()]
+        };
+        Ok(())
+    }
+
     fn a_delegate_that_fails_answering_cancels_the_quit(
         mtm: MainThreadMarker,
     ) -> Result<(), String> {
@@ -787,7 +834,7 @@ mod appkit {
             eprintln!("appkit checks need the main thread");
             return 1;
         };
-        let checks: [(&str, Check); 15] = [
+        let checks: [(&str, Check); 16] = [
             (
                 "a hosted quit asks the host with no app delegate and after one is set",
                 a_hosted_quit_asks_the_host_with_no_app_delegate_and_after_one_is_set,
@@ -811,6 +858,10 @@ mod appkit {
             (
                 "an answer for a quit that already ended is ignored",
                 an_answer_for_a_quit_that_already_ended_is_ignored,
+            ),
+            (
+                "a delegate that cancels after Ardia says yes stops the quit",
+                a_delegate_that_cancels_after_ardia_says_yes_stops_the_quit,
             ),
             (
                 "a delegate that fails answering cancels the quit",
