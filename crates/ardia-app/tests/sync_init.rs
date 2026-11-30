@@ -220,23 +220,29 @@ fn a_cold_start_that_ends_after_held_choices_are_saved_still_finishes_the_drain(
         enabled_doc(dir.path()).to_string(),
     )
     .unwrap();
-    let release = held_key(dir.path(), "dev");
+    let release = held_key_for(dir.path(), "dev", Duration::from_secs(60));
     let app = coordinator(dir.path());
     app.set_sync_type("history".into(), false);
     app.hold_for_quit();
     let watched = dir.path().to_path_buf();
     let watcher = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saved_first = false;
         while Instant::now() < deadline {
             if saved_doc(&watched).is_some_and(|saved| saved["types"]["history"] == json!(false)) {
+                saved_first = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         drop(release);
+        saved_first
     });
     let done = ui_bridge::shutdown_by(&app, Instant::now() + Duration::from_secs(4));
-    watcher.join().unwrap();
+    assert!(
+        watcher.join().unwrap(),
+        "the held choice was saved while the cold start still waited on its key"
+    );
     assert!(
         done.finished,
         "a cold start that ends inside the drain's deadline, after the held choices are saved, doesn't fail the drain"
@@ -270,6 +276,10 @@ fn a_sync_choice_made_while_sync_gets_ready_reaches_the_engine() {
 }
 
 fn held_key(dir: &Path, device: &str) -> std::sync::mpsc::Sender<()> {
+    held_key_for(dir, device, HELD)
+}
+
+fn held_key_for(dir: &Path, device: &str, hold: Duration) -> std::sync::mpsc::Sender<()> {
     let key = dir.join(format!("sync-key-{device}"));
     let made = std::process::Command::new("mkfifo")
         .arg(&key)
@@ -278,7 +288,7 @@ fn held_key(dir: &Path, device: &str) -> std::sync::mpsc::Sender<()> {
     assert!(made.success());
     let (release, released) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
-        let _ = released.recv_timeout(HELD);
+        let _ = released.recv_timeout(hold);
         serve_every_reader(&key, &[7u8; 32]);
     });
     release
