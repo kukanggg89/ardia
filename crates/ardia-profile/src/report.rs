@@ -478,9 +478,9 @@ impl Telemetry {
             return Vec::new();
         };
         if self.epoch.as_deref() != Some(epoch) {
-            record::begin_hang_period();
             self.epoch = Some(epoch.to_owned());
             self.consent_since_ns = record::ns_at(now);
+            record::begin_hang_period(self.consent_since_ns);
             self.baseline = Some((period_totals(), now));
             return Vec::new();
         }

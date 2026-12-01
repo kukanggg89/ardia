@@ -184,18 +184,23 @@ fn report_loop(mode: Mode, started: Instant) {
         }
         if last_telemetry.elapsed() >= Duration::from_secs(60) {
             last_telemetry = Instant::now();
-            send_telemetry(&mut telemetry, Instant::now(), TELEMETRY_INTERVAL);
+            send_telemetry(&mut telemetry, Instant::now, TELEMETRY_INTERVAL);
         }
     }
 }
 
-fn send_telemetry(telemetry: &mut report::Telemetry, now: Instant, interval: Duration) -> usize {
+fn send_telemetry(
+    telemetry: &mut report::Telemetry,
+    clock: impl Fn() -> Instant,
+    interval: Duration,
+) -> usize {
     let wired = TELEMETRY.lock().ok().and_then(|slot| slot.clone());
     let Some((consent, sink)) = wired else {
-        telemetry.tick(None, now, interval);
+        telemetry.tick(None, clock(), interval);
         return 0;
     };
     let epoch = consent();
+    let now = clock();
     let Some(epoch) = epoch.filter(|epoch| !epoch.is_empty()) else {
         telemetry.tick(None, now, interval);
         return 0;
@@ -549,7 +554,7 @@ pub(crate) mod tests {
             Arc::new(move |name, _, _| seen.lock().unwrap().push(name)),
         );
         record::note_stall(now_ns(), 900_000, "sync.cycle");
-        assert_eq!(send_telemetry(&mut telemetry, later, Duration::ZERO), 0);
+        assert_eq!(send_telemetry(&mut telemetry, || later, Duration::ZERO), 0);
         assert!(sent.lock().unwrap().is_empty());
         let on_at = later + Duration::from_secs(1);
         assert!(
@@ -632,14 +637,16 @@ pub(crate) mod tests {
                 .is_empty()
         );
         let crossing = span(Span::SessionSave);
-        let changed = started + TELEMETRY_INTERVAL;
+        let before = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        let changed = before + Duration::from_millis(1);
         assert!(
             telemetry
                 .tick(Some("b"), changed, TELEMETRY_INTERVAL)
                 .is_empty()
         );
         drop(crossing);
-        drop(span(Span::SettingsQuery));
+        record_since(Span::SettingsQuery, changed);
         let events = telemetry.tick(Some("b"), changed + TELEMETRY_INTERVAL, TELEMETRY_INTERVAL);
         let (_, perf) = events
             .iter()
@@ -666,7 +673,7 @@ pub(crate) mod tests {
         let opening = window_opening(FrameSlot::Main);
         let before = Instant::now();
         std::thread::sleep(Duration::from_millis(2));
-        let changed = started + TELEMETRY_INTERVAL;
+        let changed = before + Duration::from_millis(1);
         assert!(
             telemetry
                 .tick(Some("b"), changed, TELEMETRY_INTERVAL)
@@ -685,8 +692,8 @@ pub(crate) mod tests {
         record::record_frame(FrameSlot::Main, 41, &drawn(Instant::now(), [1, 1, 1], 1), 0);
         record::note_stall(record::ns_at(before), 900_000, "sync.cycle");
         record::main_busy_began(record::ns_at(before));
-        record::main_busy_ended(now_ns());
-        drop(span(Span::SettingsQuery));
+        record::main_busy_ended(record::ns_at(changed) + 1_000_000);
+        record_since(Span::SettingsQuery, changed);
         let events = telemetry.tick(Some("b"), changed + TELEMETRY_INTERVAL, TELEMETRY_INTERVAL);
         let (_, perf) = events
             .iter()
@@ -696,6 +703,7 @@ pub(crate) mod tests {
         assert!(perf.get("input_main_scroll_late").is_none());
         assert!(!perf.keys().any(|key| key.contains("first_frame")));
         assert!(perf.get("main_busy_count").is_none());
+        assert_eq!(perf["settings_query_count"], 1);
         for name in record::STALL_NAMES {
             assert_eq!(perf[&format!("main_stall_{name}")], 0, "{name}");
         }
@@ -715,7 +723,7 @@ pub(crate) mod tests {
         );
         let before = Instant::now();
         std::thread::sleep(Duration::from_millis(2));
-        let changed = started + TELEMETRY_INTERVAL;
+        let changed = before + Duration::from_millis(1);
         assert!(
             telemetry
                 .tick(Some("b"), changed, TELEMETRY_INTERVAL)
@@ -754,7 +762,7 @@ pub(crate) mod tests {
                 .is_empty(),
             "nothing gathered under the earlier period is sent under the new one"
         );
-        drop(span(Span::SessionSave));
+        record_since(Span::SessionSave, changed);
         record::note_stall(record::ns_at(changed) + 1, 300_000, "session.save");
         let sent = Arc::new(Mutex::new(
             Vec::<(&'static str, Map<String, Value>, String)>::new(),
@@ -769,7 +777,7 @@ pub(crate) mod tests {
         assert_eq!(
             send_telemetry(
                 &mut telemetry,
-                changed + TELEMETRY_INTERVAL,
+                || changed + TELEMETRY_INTERVAL,
                 TELEMETRY_INTERVAL
             ),
             1

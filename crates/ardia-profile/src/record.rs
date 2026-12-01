@@ -948,8 +948,8 @@ pub(crate) fn take_period_longest_stall() -> u64 {
     PERIOD_LONGEST_STALL_US.swap(0, Relaxed)
 }
 
-pub(crate) fn begin_hang_period() {
-    PERIOD_STARTED_NS.store(now_ns(), Relaxed);
+pub(crate) fn begin_hang_period(at_ns: u64) {
+    PERIOD_STARTED_NS.store(at_ns, Relaxed);
     if let Ok(mut hangs) = HANGS.lock() {
         hangs.queued.clear();
         hangs.queued_ever = 0;
